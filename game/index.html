@@ -1,28 +1,19 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<link rel="icon" href="data:,">
-<title>Nova Bloom — a neon garden arcade</title>
+<title>Nova Bloom</title>
 <style>
-  html, body { margin: 0; padding: 0; background: #070818; height: 100%; }
-  body {
-    display: flex; flex-direction: column; align-items: center; justify-content: center;
-    font-family: Arial, Helvetica, sans-serif; color: #9fb2d8;
-  }
-  canvas {
-    width: min(1280px, 96vw); height: auto; aspect-ratio: 16 / 9;
-    background: #0b1030; border-radius: 6px;
-    box-shadow: 0 0 60px rgba(120, 80, 255, 0.35);
-  }
-  p { margin: 12px 0 0; font-size: 14px; letter-spacing: 0.04em; }
-  p b { color: #f4f7ff; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #070412; }
+  #game { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; cursor: crosshair; }
+  /* Read aloud, never shown: the status line screen readers announce. */
+  #status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 </style>
 </head>
 <body>
-<canvas id="game" width="1280" height="720"></canvas>
-<p><b>NOVA BLOOM</b> — WASD / arrows to fly, mouse to aim, hold click or Space to fire. P pauses, M mutes.</p>
+<canvas id="game" aria-label="Nova Bloom: fly the firefly ship with WASD or arrow keys, aim with the mouse, hold click or Space to fire"></canvas>
+<p id="status" role="status" aria-live="polite"></p>
 <script type="module" src="./src/main.js"></script>
 </body>
 </html>

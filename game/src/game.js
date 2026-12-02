@@ -1,295 +1,306 @@
-// The game itself: one world, four screens, a fixed-step loop. Collisions and
-// scoring live here; movement lives in entities, waves in waves, drawing in
-// render.
-import { BEST_STORE_KEY, CHAIN_WINDOW, LIVES_AT_START, STAGE_H, STAGE_W, TICK } from './config.js';
-import { makeRandom } from './random.js';
-import { makeAudio } from './audio.js';
-import { makeInput } from './input.js';
-import {
-  burst,
-  hurtShip,
-  killPest,
-  makeShip,
-  spawnPest,
-  updateFloats,
-  updateParticles,
-  updatePests,
-  updatePickups,
-  updateShip,
-  updateShots,
-  updateSpines,
-} from './entities.js';
-import { updateWaves } from './waves.js';
-import { paint, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
+// The game's rules and state, with no drawing and no browser in it: the firefly
+// ship, its bullets, the enemies, nectar drops, combo chains, lives and waves.
+// step() advances one fixed step and returns what happened as bit flags, so the
+// caller can react (sounds, announcements) without the game knowing about
+// screens or audio. Nothing here allocates after createGame returns, except the
+// short arrays the wave plan builds.
 
-export function makeWorld(seed, input, audio) {
-  const rng = makeRandom(seed);
+import { COMBO_WINDOW, FIELD, LIVES, NECTAR, PALETTE, PLAYER, POOL, WAVE } from './config.js';
+import { KIND_MITE, KIND_POD, KIND_WASP, makeBullet, makeEnemy, makeNectar, makeParticle, makePlayer, steerEnemy, touches } from './entities.js';
+import { clearBonus, planWave, spawnPoint } from './waves.js';
+import { range } from './random.js';
+
+export const EVENT_SHOOT = 1;
+export const EVENT_KILL = 2;
+export const EVENT_HIT = 4;
+export const EVENT_NECTAR = 8;
+export const EVENT_WAVE = 16;
+export const EVENT_OVER = 32;
+
+export function createGame(random) {
+  const player = makePlayer();
+  const bullets = [];
+  const enemies = [];
+  const drops = [];
+  const particles = [];
   const stars = [];
-  for (let i = 0; i < 130; i++) {
-    stars.push({
-      x: rng.range(0, STAGE_W),
-      y: rng.range(0, STAGE_H),
-      size: rng.range(1, 2.6),
-      twinkle: rng.odds(0.6),
-      tw: rng.range(0.5, 2),
-      ph: rng.range(0, Math.PI * 2),
+  const blooms = [];
+  for (let i = 0; i < 90; i += 1) {
+    stars.push({ x: random() * FIELD.width, y: random() * FIELD.height, size: range(random, 0.6, 2.2), phase: random() * 6.28 });
+  }
+  for (let i = 0; i < 7; i += 1) {
+    blooms.push({
+      x: random() * FIELD.width,
+      y: random() * FIELD.height,
+      r: range(random, 120, 260),
+      color: [PALETTE.nebulaPink, PALETTE.nebulaTeal, PALETTE.nebulaViolet][i % 3],
+      alpha: range(random, 0.05, 0.12),
     });
   }
-  const nebulas = [];
-  const nebColors = ['rgba(120, 80, 255, 0.14)', 'rgba(255, 80, 160, 0.10)', 'rgba(60, 220, 180, 0.09)'];
-  for (let i = 0; i < 7; i++) {
-    nebulas.push({
-      x: rng.range(0, STAGE_W),
-      y: rng.range(0, STAGE_H),
-      r: rng.range(90, 220),
-      color: nebColors[i % nebColors.length],
-    });
-  }
-  return {
-    rng,
-    input,
-    audio,
-    seed,
-    screen: SCREEN_TITLE,
-    time: 0,
+
+  const state = {
+    player,
+    bullets,
+    enemies,
+    drops,
+    particles,
+    stars,
+    blooms,
     score: 0,
-    best: 0,
-    chain: 0,
-    chainTimer: 0,
-    multiplier: 1,
-    lives: LIVES_AT_START,
-    wave: 0,
-    waveState: 'intro',
-    waveTimer: 1,
+    lives: LIVES,
+    wave: 1,
+    combo: 0,
+    comboTimer: 0,
+    kills: 0,
+    elapsed: 0,
+    over: false,
+    wavePhase: 'spawning',
+    intermission: 0,
     spawnQueue: [],
     spawnTimer: 0,
-    banner: '',
-    bannerTimer: 0,
-    ship: makeShip(STAGE_W / 2, STAGE_H - 140),
-    shots: [],
-    spines: [],
-    pests: [],
-    pickups: [],
-    particles: [],
-    floats: [],
     shake: 0,
-    flash: 0,
-    kills: 0,
-    stars,
-    nebulas,
-    spawnPest(kind) {
-      spawnPest(this, kind);
-    },
+    flash: '',
   };
-}
 
-export function makeGame(canvas, seed) {
-  const input = makeInput(canvas);
-  const audio = makeAudio();
-  const world = makeWorld(seed, input, audio);
-  try {
-    world.best = Number.parseInt(window.localStorage.getItem(BEST_STORE_KEY) ?? '0', 10) || 0;
-  } catch {
-    world.best = 0;
-  }
-
-  function keepBest() {
-    if (world.score <= world.best) return;
-    world.best = world.score;
-    try {
-      window.localStorage.setItem(BEST_STORE_KEY, String(world.best));
-    } catch {
-      // Storage can be off: the best then lasts this visit only.
+  function burst(x, y, color, count) {
+    for (let i = 0; i < count; i += 1) {
+      if (particles.length >= POOL.particles) particles.shift();
+      particles.push(makeParticle(x, y, color, random));
     }
   }
 
-  function beginPlay() {
-    const fresh = makeWorld(world.seed, input, audio);
-    fresh.best = world.best;
-    Object.assign(world, fresh);
-    world.screen = SCREEN_PLAY;
-    world.waveState = 'intro';
-    world.waveTimer = 0.6;
-    audio.wake();
+  function startWave(n) {
+    state.wave = n;
+    state.spawnQueue = planWave(n, random);
+    state.spawnTimer = 0.6;
+    state.wavePhase = 'spawning';
   }
 
-  function endGame() {
-    world.screen = SCREEN_OVER;
-    keepBest();
+  function reset() {
+    player.x = FIELD.width / 2;
+    player.y = FIELD.height - 110;
+    player.vx = 0;
+    player.vy = 0;
+    player.angle = -Math.PI / 2;
+    player.invulnerable = 0;
+    player.fireTimer = 0;
+    bullets.length = 0;
+    enemies.length = 0;
+    drops.length = 0;
+    particles.length = 0;
+    state.score = 0;
+    state.lives = LIVES;
+    state.combo = 0;
+    state.comboTimer = 0;
+    state.kills = 0;
+    state.elapsed = 0;
+    state.over = false;
+    state.intermission = 0;
+    state.shake = 0;
+    state.flash = '';
+    startWave(1);
   }
 
-  function tickChain(dt) {
-    if (world.chain > 0) {
-      world.chainTimer -= dt;
-      if (world.chainTimer <= 0) {
-        world.chain = 0;
-        world.multiplier = 1;
+  /** Drop the whole of wave `n` at once, scattered across the garden, for the late-wave screenshot scene. */
+  function burstWave(n) {
+    reset();
+    state.wave = n;
+    state.spawnQueue = [];
+    const entries = planWave(n, random);
+    for (const entry of entries) {
+      enemies.push(makeEnemy(entry.kind, range(random, 50, FIELD.width - 50), range(random, 40, FIELD.height - 220), random));
+    }
+    state.wavePhase = 'fighting';
+  }
+
+  function killEnemy(index) {
+    const enemy = enemies[index];
+    enemies.splice(index, 1);
+    state.kills += 1;
+    if (state.comboTimer > 0) state.combo += 1;
+    else state.combo = 1;
+    state.comboTimer = COMBO_WINDOW;
+    state.score += enemy.score + 5 * (state.combo - 1);
+    const color = enemy.kind === KIND_POD ? PALETTE.pod : enemy.kind === KIND_WASP ? PALETTE.wasp : PALETTE.mite;
+    burst(enemy.x, enemy.y, color, enemy.kind === KIND_POD ? 18 : 10);
+    if (enemy.kind === KIND_POD) {
+      drops.push(makeNectar(enemy.x, enemy.y, random));
+      // A burst pod spills two mites.
+      for (let i = 0; i < 2; i += 1) {
+        if (enemies.length < POOL.enemies) enemies.push(makeEnemy(KIND_MITE, enemy.x + range(random, -20, 20), enemy.y + range(random, -10, 10), random));
+      }
+    } else if (random() < NECTAR.dropChance) {
+      drops.push(makeNectar(enemy.x, enemy.y, random));
+    }
+  }
+
+  function hurtPlayer() {
+    state.lives -= 1;
+    state.combo = 0;
+    state.comboTimer = 0;
+    player.invulnerable = PLAYER.invulnerable;
+    player.vx = -player.vx * 0.6;
+    player.vy = -player.vy * 0.6;
+    state.shake = 0.35;
+    burst(player.x, player.y, PALETTE.playerGlow, 22);
+    if (state.lives <= 0) {
+      state.over = true;
+      return EVENT_HIT | EVENT_OVER;
+    }
+    return EVENT_HIT;
+  }
+
+  /**
+   * One fixed step. `input` is { mx, my, ax, ay, fire }: the steering vector,
+   * the aim point in field coordinates, and whether fire is held. With
+   * `harmless` set (the title screen's backdrop) things move but nothing
+   * touches the player and nothing scores.
+   */
+  function step(dt, input, harmless) {
+    let events = 0;
+    if (state.over) return events;
+    state.elapsed += dt;
+    if (state.shake > 0) state.shake = Math.max(0, state.shake - dt);
+
+    // --- player ---
+    player.vx += input.mx * PLAYER.accel * dt;
+    player.vy += input.my * PLAYER.accel * dt;
+    const drag = Math.max(0, 1 - PLAYER.drag * dt);
+    player.vx *= drag;
+    player.vy *= drag;
+    const speed = Math.hypot(player.vx, player.vy);
+    if (speed > PLAYER.maxSpeed) {
+      player.vx = (player.vx / speed) * PLAYER.maxSpeed;
+      player.vy = (player.vy / speed) * PLAYER.maxSpeed;
+    }
+    player.x = Math.min(FIELD.width - player.radius, Math.max(player.radius, player.x + player.vx * dt));
+    player.y = Math.min(FIELD.height - player.radius, Math.max(player.radius, player.y + player.vy * dt));
+    player.angle = Math.atan2(input.ay - player.y, input.ax - player.x);
+    player.wing += dt * 26;
+    if (player.invulnerable > 0) player.invulnerable = Math.max(0, player.invulnerable - dt);
+
+    // --- firing ---
+    player.fireTimer -= dt;
+    if (input.fire && player.fireTimer <= 0 && !harmless) {
+      player.fireTimer = PLAYER.fireInterval;
+      const tip = player.radius + 6;
+      bullets.push(makeBullet(player.x + Math.cos(player.angle) * tip, player.y + Math.sin(player.angle) * tip, player.angle + range(random, -0.03, 0.03)));
+      if (bullets.length > POOL.bullets) bullets.shift();
+      events |= EVENT_SHOOT;
+    }
+
+    // --- spawning ---
+    if (state.wavePhase === 'spawning') {
+      state.spawnTimer -= dt;
+      if (state.spawnTimer <= 0 && state.spawnQueue.length > 0) {
+        const entry = state.spawnQueue.shift();
+        const at = spawnPoint(state.wave, random);
+        enemies.push(makeEnemy(entry.kind, at.x, at.y, random));
+        state.spawnTimer = entry.delay;
+      }
+      if (state.spawnQueue.length === 0) state.wavePhase = 'fighting';
+    } else if (state.wavePhase === 'clear') {
+      state.intermission -= dt;
+      if (state.intermission <= 0) startWave(state.wave + 1);
+    }
+
+    // --- bullets ---
+    for (let i = bullets.length - 1; i >= 0; i -= 1) {
+      const b = bullets[i];
+      b.x += b.vx * dt;
+      b.y += b.vy * dt;
+      b.life -= dt;
+      if (b.life <= 0 || b.x < -20 || b.x > FIELD.width + 20 || b.y < -20 || b.y > FIELD.height + 20) {
+        bullets.splice(i, 1);
       }
     }
-  }
 
-  function extendChain() {
-    world.chain += 1;
-    world.chainTimer = CHAIN_WINDOW;
-    world.multiplier = 1 + Math.min(4, Math.floor(world.chain / 4));
-  }
-
-  function breakChain() {
-    world.chain = 0;
-    world.multiplier = 1;
-  }
-
-  function collide() {
-    const s = world.ship;
-    // Shots against pests.
-    for (let bi = world.shots.length - 1; bi >= 0; bi--) {
-      const b = world.shots[bi];
-      for (let ei = world.pests.length - 1; ei >= 0; ei--) {
-        const e = world.pests[ei];
-        const dx = b.x - e.x;
-        const dy = b.y - e.y;
-        if (dx * dx + dy * dy < (b.radius + e.radius) ** 2) {
-          world.shots.splice(bi, 1);
-          e.hp -= 1;
-          burst(world, b.x, b.y, '#ffe66d', 4, 120);
-          if (e.hp <= 0) {
-            extendChain();
-            killPest(world, ei);
-          }
-          break;
+    // --- enemies ---
+    for (let i = enemies.length - 1; i >= 0; i -= 1) {
+      const enemy = enemies[i];
+      steerEnemy(enemy, player, dt, random);
+      if (harmless) continue;
+      if (player.invulnerable === 0 && touches(enemy, player)) {
+        enemies.splice(i, 1);
+        burst(enemy.x, enemy.y, PALETTE.mite, 12);
+        events |= hurtPlayer();
+        if (state.over) {
+          events |= EVENT_OVER;
+          return events;
         }
+        continue;
       }
-    }
-    if (!s.alive) return;
-    // Pests and spines against the ship.
-    for (let ei = world.pests.length - 1; ei >= 0; ei--) {
-      const e = world.pests[ei];
-      const dx = s.x - e.x;
-      const dy = s.y - e.y;
-      if (dx * dx + dy * dy < (s.radius + e.radius - 4) ** 2) {
-        if (hurtShip(world)) {
-          breakChain();
-          world.pests.splice(ei, 1);
-          burst(world, e.x, e.y, '#ff5d8f', 14, 200);
+      for (let j = bullets.length - 1; j >= 0; j -= 1) {
+        const b = bullets[j];
+        if (!touches(b, enemy)) continue;
+        bullets.splice(j, 1);
+        enemy.hp -= 1;
+        burst(b.x, b.y, PALETTE.bullet, 3);
+        if (enemy.hp <= 0) {
+          killEnemy(i);
+          events |= EVENT_KILL;
         }
         break;
       }
     }
-    for (let ti = world.spines.length - 1; ti >= 0; ti--) {
-      const t = world.spines[ti];
-      const dx = s.x - t.x;
-      const dy = s.y - t.y;
-      if (dx * dx + dy * dy < (s.radius + t.radius - 2) ** 2) {
-        world.spines.splice(ti, 1);
-        if (hurtShip(world)) breakChain();
-        break;
+
+    // --- nectar ---
+    for (let i = drops.length - 1; i >= 0; i -= 1) {
+      const drop = drops[i];
+      drop.sway += dt * 2;
+      const dx = player.x - drop.x;
+      const dy = player.y - drop.y;
+      const dist = Math.hypot(dx, dy) || 1;
+      if (!harmless && dist < NECTAR.magnet) {
+        drop.vx += (dx / dist) * 900 * dt;
+        drop.vy += (dy / dist) * 900 * dt;
+      } else {
+        drop.vx += Math.sin(drop.sway) * 30 * dt;
+        drop.vy += (NECTAR.fall - drop.vy) * dt;
+      }
+      drop.x += drop.vx * dt;
+      drop.y += drop.vy * dt;
+      if (drop.y > FIELD.height + 20 || drop.x < -20 || drop.x > FIELD.width + 20) {
+        drops.splice(i, 1);
+        continue;
+      }
+      if (!harmless && dist < NECTAR.collect + player.radius) {
+        drops.splice(i, 1);
+        state.score += NECTAR.score;
+        burst(drop.x, drop.y, PALETTE.nectar, 8);
+        events |= EVENT_NECTAR;
       }
     }
-    // Pickups: nectar pays, a heart heals, a bomb clears the field.
-    for (let pi = world.pickups.length - 1; pi >= 0; pi--) {
-      const pk = world.pickups[pi];
-      const dx = s.x - pk.x;
-      const dy = s.y - pk.y;
-      if (dx * dx + dy * dy < (s.radius + 16) ** 2) {
-        world.pickups.splice(pi, 1);
-        if (pk.kind === 'nectar') {
-          world.score += 25 * world.multiplier;
-          world.audio.pickup();
-        } else if (pk.kind === 'heart') {
-          world.lives = Math.min(5, world.lives + 1);
-          world.audio.heart();
-        } else {
-          for (let ei = world.pests.length - 1; ei >= 0; ei--) {
-            extendChain();
-            killPest(world, ei);
-          }
-          burst(world, s.x, s.y, '#7df9d8', 40, 420);
-          world.shake = 10;
-        }
+
+    // --- particles ---
+    for (let i = particles.length - 1; i >= 0; i -= 1) {
+      const p = particles[i];
+      p.life -= dt;
+      if (p.life <= 0) {
+        particles.splice(i, 1);
+        continue;
       }
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.vx *= 0.98;
+      p.vy *= 0.98;
     }
-    if (!s.alive) endGame();
+
+    // --- combo and wave clear ---
+    if (state.comboTimer > 0) {
+      state.comboTimer -= dt;
+      if (state.comboTimer <= 0) state.combo = 0;
+    }
+    if (!harmless && state.wavePhase === 'fighting' && enemies.length === 0) {
+      state.score += clearBonus(state.wave);
+      state.wavePhase = 'clear';
+      state.intermission = WAVE.intermission;
+      state.flash = `WAVE ${state.wave} CLEAR  +${clearBonus(state.wave)}`;
+      events |= EVENT_WAVE;
+    }
+    return events;
   }
 
-  function step(dt) {
-    world.time += dt;
-    if (world.bannerTimer > 0) world.bannerTimer -= dt;
-    if (world.shake > 0) world.shake = Math.max(0, world.shake - dt * 30);
-    if (world.flash > 0) world.flash = Math.max(0, world.flash - dt);
-    if (input.justPressed('KeyM')) {
-      const muted = audio.flipMute();
-      world.banner = muted ? 'SOUND OFF' : 'SOUND ON';
-      world.bannerTimer = 1;
-    }
-    if (world.screen === SCREEN_TITLE) {
-      updateParticles(world, dt);
-      updateFloats(world, dt);
-      if (input.justPressed('Enter') || input.justTapped()) beginPlay();
-      return;
-    }
-    if (world.screen === SCREEN_PAUSED) {
-      if (input.justPressed('KeyP') || input.justPressed('Escape') || input.justTapped()) {
-        world.screen = SCREEN_PLAY;
-      }
-      return;
-    }
-    if (world.screen === SCREEN_OVER) {
-      updateParticles(world, dt);
-      updateFloats(world, dt);
-      if (input.justPressed('KeyR') || input.justPressed('Enter') || input.justTapped()) beginPlay();
-      return;
-    }
-    // Playing.
-    if (input.justPressed('KeyP') || input.justPressed('Escape')) {
-      world.screen = SCREEN_PAUSED;
-      return;
-    }
-    tickChain(dt);
-    updateWaves(world, dt);
-    updateShip(world, dt);
-    updateShots(world, dt);
-    updateSpines(world, dt);
-    updatePests(world, dt);
-    updatePickups(world, dt);
-    updateParticles(world, dt);
-    updateFloats(world, dt);
-    collide();
-  }
-
-  let acc = 0;
-  let last = 0;
-  function frame(now) {
-    const dt = Math.min(0.25, (now - last) / 1000 || 0);
-    last = now;
-    acc += dt;
-    let steps = 0;
-    while (acc >= TICK && steps < 5) {
-      step(TICK);
-      acc -= TICK;
-      steps += 1;
-    }
-    if (steps === 5) acc = 0;
-    const ctx = canvas.getContext('2d');
-    paint(ctx, world, world.screen);
-    requestAnimationFrame(frame);
-  }
-
-  return {
-    world,
-    run() {
-      requestAnimationFrame((now) => {
-        last = now;
-        requestAnimationFrame(frame);
-      });
-    },
-    // One fixed step, for tests and staged shots: no clock, no drawing loop.
-    tick() {
-      step(TICK);
-    },
-    paintNow() {
-      const ctx = canvas.getContext('2d');
-      paint(ctx, world, world.screen);
-    },
-    beginPlay,
-  };
+  reset();
+  return { state, reset, step, burstWave };
 }

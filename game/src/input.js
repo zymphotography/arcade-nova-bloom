@@ -1,81 +1,107 @@
-// Keyboard and mouse, read in stage pixels. Edge presses go through
-// justPressed, which eats the press, so holding a key never restarts the game
-// again and again.
-export function makeInput(canvas) {
-  const held = new Set();
-  const fresh = new Set();
-  const pointer = { x: 0, y: 0, down: false, seen: false };
-  let tapped = false;
+// Keyboard and pointer input. Held keys give a steering vector and a held fire
+// state; one-shot presses (confirm, pause, mute, restart) are queued as bit flags
+// and taken once by the loop, so a press between two frames is never lost and
+// never counted twice. The mouse aims: the ship fires toward the cursor.
 
-  function toStage(event) {
-    const box = canvas.getBoundingClientRect();
-    return {
-      x: ((event.clientX - box.left) / box.width) * canvas.width,
-      y: ((event.clientY - box.top) / box.height) * canvas.height,
-    };
+export const ACTION_CONFIRM = 1;
+export const ACTION_PAUSE = 2;
+export const ACTION_MUTE = 4;
+export const ACTION_RESTART = 8;
+
+const UP = new Set(['ArrowUp', 'KeyW']);
+const DOWN = new Set(['ArrowDown', 'KeyS']);
+const LEFT = new Set(['ArrowLeft', 'KeyA']);
+const RIGHT = new Set(['ArrowRight', 'KeyD']);
+const CONFIRM = new Set(['Space', 'Enter']);
+const PAUSE = new Set(['KeyP', 'Escape']);
+const MUTE = new Set(['KeyM']);
+const RESTART = new Set(['KeyR']);
+
+export function createInput(canvas) {
+  const keys = { up: false, down: false, left: false, right: false };
+  let actions = 0;
+  let firing = false;
+  let mouseDown = false;
+  let spaceDown = false;
+  const aim = { x: 0, y: 0 };
+
+  function press(event) {
+    if (UP.has(event.code)) keys.up = true;
+    else if (DOWN.has(event.code)) keys.down = true;
+    else if (LEFT.has(event.code)) keys.left = true;
+    else if (RIGHT.has(event.code)) keys.right = true;
+    else if (CONFIRM.has(event.code)) {
+      if (!event.repeat) actions |= ACTION_CONFIRM;
+      spaceDown = true;
+    } else if (PAUSE.has(event.code)) {
+      if (!event.repeat) actions |= ACTION_PAUSE;
+    } else if (MUTE.has(event.code)) {
+      if (!event.repeat) actions |= ACTION_MUTE;
+    } else if (RESTART.has(event.code)) {
+      if (!event.repeat) actions |= ACTION_RESTART;
+    } else return;
+    event.preventDefault();
   }
 
-  window.addEventListener('keydown', (event) => {
-    if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' '].includes(event.key)) {
-      event.preventDefault();
-    }
-    if (!held.has(event.code)) fresh.add(event.code);
-    held.add(event.code);
-  });
-  window.addEventListener('keyup', (event) => held.delete(event.code));
+  function release(event) {
+    if (UP.has(event.code)) keys.up = false;
+    else if (DOWN.has(event.code)) keys.down = false;
+    else if (LEFT.has(event.code)) keys.left = false;
+    else if (RIGHT.has(event.code)) keys.right = false;
+    else if (CONFIRM.has(event.code)) spaceDown = false;
+  }
+
+  // The aim is kept in playfield coordinates; the renderer tells us the scale.
+  let toField = (clientX, clientY) => ({ x: clientX, y: clientY });
+  function trackPointer(event) {
+    const point = toField(event.clientX, event.clientY);
+    aim.x = point.x;
+    aim.y = point.y;
+  }
+
+  window.addEventListener('keydown', press);
+  window.addEventListener('keyup', release);
+  // A key released while the tab is hidden never sends keyup: let go on blur.
   window.addEventListener('blur', () => {
-    held.clear();
-    pointer.down = false;
+    keys.up = keys.down = keys.left = keys.right = false;
+    spaceDown = false;
+    mouseDown = false;
   });
-  canvas.addEventListener('mousemove', (event) => {
-    const p = toStage(event);
-    pointer.x = p.x;
-    pointer.y = p.y;
-    pointer.seen = true;
+  canvas.addEventListener('pointermove', trackPointer);
+  canvas.addEventListener('pointerdown', (event) => {
+    trackPointer(event);
+    mouseDown = true;
+    actions |= ACTION_CONFIRM;
   });
-  canvas.addEventListener('mousedown', (event) => {
-    const p = toStage(event);
-    pointer.x = p.x;
-    pointer.y = p.y;
-    pointer.down = true;
-    tapped = true;
-  });
-  window.addEventListener('mouseup', () => {
-    pointer.down = false;
+  window.addEventListener('pointerup', () => {
+    mouseDown = false;
   });
 
   return {
-    held,
-    pointer,
-    down(code) {
-      return held.has(code);
+    /** The steering vector, each component -1, 0 or 1. */
+    move() {
+      return {
+        x: (keys.right ? 1 : 0) - (keys.left ? 1 : 0),
+        y: (keys.down ? 1 : 0) - (keys.up ? 1 : 0),
+      };
     },
-    justPressed(code) {
-      if (!fresh.has(code)) return false;
-      fresh.delete(code);
-      return true;
+    /** Where the ship is aiming, in playfield coordinates. */
+    aim() {
+      return aim;
     },
-    justTapped() {
-      if (!tapped) return false;
-      tapped = false;
-      return true;
+    /** True while the fire button or Space is held. */
+    firing() {
+      return mouseDown || spaceDown;
     },
-    // Arrows and WASD share one -1/0/1 movement pair.
-    steer() {
-      let x = 0;
-      let y = 0;
-      if (held.has('ArrowLeft') || held.has('KeyA')) x -= 1;
-      if (held.has('ArrowRight') || held.has('KeyD')) x += 1;
-      if (held.has('ArrowUp') || held.has('KeyW')) y -= 1;
-      if (held.has('ArrowDown') || held.has('KeyS')) y += 1;
-      if (x !== 0 && y !== 0) {
-        x *= Math.SQRT1_2;
-        y *= Math.SQRT1_2;
-      }
-      return { x, y };
+    /** The one-shot presses since the last call, as ACTION_* flags. */
+    takeActions() {
+      const taken = actions;
+      actions = 0;
+      return taken;
     },
-    shooting() {
-      return pointer.down || held.has('Space');
+    /** The renderer installs the screen-to-field mapping for the mouse. */
+    setAimMapping(fn) {
+      toField = fn;
     },
   };
 }

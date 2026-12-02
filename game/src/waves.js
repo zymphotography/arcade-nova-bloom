@@ -1,69 +1,44 @@
-// The wave director: buys a queue of pests from the wave's budget, trickles
-// them in, and calls the wave cleared once the queue and the field are both empty.
-import { PESTS, waveBudget } from './config.js';
+// Wave plans: what a wave sends and when. A wave is a queue of spawn entries,
+// each with a delay after the previous one; the game drains the queue while the
+// wave is spawning, and the wave is cleared once the queue is empty and no
+// enemy is left alive.
 
-export function buildQueue(world, wave) {
-  let budget = waveBudget(wave);
-  const queue = [];
-  const kinds = ['mite', 'mite', 'mite', 'wasp', 'pod'];
-  // Later waves may field wasps and pods; the first wave is mites only.
-  const pool = wave === 1 ? ['mite'] : wave === 2 ? ['mite', 'mite', 'wasp'] : kinds;
-  while (budget > 0) {
-    const kind = world.rng.choose(pool);
-    const cost = PESTS[kind].cost;
-    if (cost > budget && queue.length > 0) {
-      queue.push('mite');
-      budget -= 1;
-    } else {
-      queue.push(kind);
-      budget -= cost;
-    }
+import { FIELD, WAVE } from './config.js';
+import { KIND_MITE, KIND_POD, KIND_WASP } from './entities.js';
+import { range } from './random.js';
+
+/** The full spawn list for wave `n`, shuffled by the seeded random. */
+export function planWave(n, random) {
+  const entries = [];
+  const add = (kind, count) => {
+    for (let i = 0; i < count; i += 1) entries.push({ kind, delay: 0 });
+  };
+  add(KIND_MITE, WAVE.mites(n));
+  add(KIND_POD, WAVE.pods(n));
+  add(KIND_WASP, WAVE.wasps(n));
+  // Shuffle so the kinds arrive mixed, then space them out over the wave.
+  for (let i = entries.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(random() * (i + 1));
+    const tmp = entries[i];
+    entries[i] = entries[j];
+    entries[j] = tmp;
   }
-  // Shuffle the queue so the wave never arrives in kind order.
-  for (let i = queue.length - 1; i > 0; i--) {
-    const j = Math.floor(world.rng.next() * (i + 1));
-    [queue[i], queue[j]] = [queue[j], queue[i]];
-  }
-  return queue;
+  const gap = WAVE.spawnGap(n);
+  for (let i = 0; i < entries.length; i += 1) entries[i].delay = gap * (0.5 + random() * 0.8);
+  return entries;
 }
 
-export function startWave(world, wave) {
-  world.wave = wave;
-  world.waveState = 'active';
-  world.spawnQueue = buildQueue(world, wave);
-  world.spawnTimer = 0.5;
-  world.banner = `WAVE ${wave}`;
-  world.bannerTimer = 1.6;
-  world.audio.wave();
+/** Where a fresh enemy appears: along the top edge, or the side edges on later waves. */
+export function spawnPoint(n, random) {
+  const side = n >= 3 && random() < 0.3;
+  if (side) {
+    const left = random() < 0.5;
+    return { x: left ? -24 : FIELD.width + 24, y: range(random, 40, FIELD.height * 0.5) };
+  }
+  return { x: range(random, 40, FIELD.width - 40), y: -30 };
 }
 
-export function updateWaves(world, dt) {
-  if (world.waveState === 'intro') {
-    world.waveTimer -= dt;
-    if (world.waveTimer <= 0) startWave(world, world.wave + 1);
-    return;
-  }
-  if (world.waveState !== 'active') return;
-  if (world.spawnQueue.length > 0) {
-    world.spawnTimer -= dt;
-    if (world.spawnTimer <= 0) {
-      world.spawnTimer = Math.max(0.25, 0.9 - world.wave * 0.05);
-      const kind = world.spawnQueue.shift();
-      world.spawnPest(kind);
-    }
-  } else if (world.pests.length === 0) {
-    world.waveState = 'cleared';
-    world.waveTimer = 2.2;
-    const bonus = 50 * world.wave;
-    world.score += bonus;
-    world.banner = `WAVE ${world.wave} CLEARED  +${bonus}`;
-    world.bannerTimer = 2.0;
-  }
-  if (world.waveState === 'cleared') {
-    world.waveTimer -= dt;
-    if (world.waveTimer <= 0) {
-      world.waveState = 'intro';
-      world.waveTimer = 0.8;
-    }
-  }
+/** Points for clearing wave `n`. */
+export function clearBonus(n) {
+  return WAVE.clearBonus(n);
 }

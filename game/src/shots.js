@@ -1,111 +1,148 @@
-// Staged scenes for screenshots: each one builds a fixed, readable moment of
-// the game — title, mid-wave action, a late-wave swarm, game over — paints it
-// twice and sets window.__shotReady so the screenshot lands on a settled frame.
-import { STAGE_H, STAGE_W } from './config.js';
-import { burst, makeShip, spawnPest } from './entities.js';
+// The screenshot scenes behind ?shot=title|action|swarm|over. Each one plays the
+// real rules forward from a fresh game for a fixed number of steps, steered by a
+// simple autopilot, so the frame is what a short game really looks like and the
+// same seed always gives the same frame.
+
+import { STEP } from './config.js';
+import { EVENT_OVER } from './game.js';
 import { SCREEN_OVER, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
 
-function scatterPests(world, kinds, rng) {
-  for (const kind of kinds) {
-    spawnPest(world, kind, rng.range(80, STAGE_W - 80), rng.range(90, STAGE_H - 220));
+const TITLE_SECONDS = 6;
+const ACTION_SECONDS = 24;
+const SWARM_SETTLE_SECONDS = 1.0;
+const OVER_LIMIT_SECONDS = 600;
+const SAMPLE = 1 / 30;
+const SWARM_WAVE = 5;
+
+/** The nearest thing worth chasing: a nectar drop first, else the closest enemy. */
+function nearestTarget(state) {
+  let best = null;
+  let bestDist = Infinity;
+  for (const drop of state.drops) {
+    const d = Math.hypot(drop.x - state.player.x, drop.y - state.player.y);
+    if (d < bestDist) {
+      bestDist = d;
+      best = { x: drop.x, y: drop.y, nectar: true };
+    }
   }
+  if (best !== null && bestDist < 320) return best;
+  for (const enemy of state.enemies) {
+    const d = Math.hypot(enemy.x - state.player.x, enemy.y - state.player.y);
+    if (d < bestDist) {
+      bestDist = d;
+      best = { x: enemy.x, y: enemy.y, nectar: false };
+    }
+  }
+  return best;
 }
 
-function scatterShots(world, count, rng) {
-  const s = world.ship;
-  for (let i = 0; i < count; i++) {
-    const a = rng.range(-Math.PI / 2 - 0.5, -Math.PI / 2 + 0.5);
-    world.shots.push({
-      x: s.x + Math.cos(a) * rng.range(40, 200),
-      y: s.y + Math.sin(a) * rng.range(40, 200),
-      vx: Math.cos(a) * 660,
-      vy: Math.sin(a) * 660,
-      radius: 5,
-      life: 1.2,
-    });
+/**
+ * Steer toward the target but keep a little distance from enemies: approach to
+ * about 180 pixels, then strafe sideways so the ship keeps firing without
+ * ramming anything. Returns the input object the game step takes.
+ */
+function autopilot(state) {
+  const player = state.player;
+  const target = nearestTarget(state);
+  let mx = 0;
+  let my = 0;
+  let ax = player.x;
+  let ay = player.y - 200;
+  if (target !== null) {
+    ax = target.x;
+    ay = target.y;
+    const dx = target.x - player.x;
+    const dy = target.y - player.y;
+    const dist = Math.hypot(dx, dy) || 1;
+    if (target.nectar || dist > 200) {
+      mx = dx / dist;
+      my = dy / dist;
+    } else {
+      // Strafe around the enemy at firing range.
+      mx = -dy / dist;
+      my = dx / dist;
+    }
+  } else {
+    // Nothing to chase: drift back toward the middle of the garden.
+    const dx = 640 - player.x;
+    const dy = 420 - player.y;
+    const dist = Math.hypot(dx, dy) || 1;
+    if (dist > 60) {
+      mx = dx / dist;
+      my = dy / dist;
+    }
   }
+  return { mx, my, ax, ay, fire: target !== null };
 }
 
-export function stageShot(name, world, best) {
-  const rng = world.rng;
-  world.best = best;
-  world.shots = [];
-  world.spines = [];
-  world.pests = [];
-  world.pickups = [];
-  world.particles = [];
-  world.floats = [];
-  world.bannerTimer = 0;
-  world.shake = 0;
-  world.flash = 0;
-  if (name === 'title') {
-    world.screen = SCREEN_TITLE;
-    world.score = 0;
-    world.lives = 3;
-    world.wave = 0;
-    scatterPests(world, ['mite', 'mite', 'pod', 'wasp', 'mite'], rng);
-    return { screen: SCREEN_TITLE, best };
-  }
+/** The idle input the title backdrop uses: the ship hovers near the bottom. */
+function idleInput(state) {
+  const player = state.player;
+  const dx = 640 - player.x;
+  const dy = 600 - player.y;
+  const dist = Math.hypot(dx, dy) || 1;
+  return {
+    mx: dist > 40 ? dx / dist : 0,
+    my: dist > 40 ? dy / dist : 0,
+    ax: player.x,
+    ay: player.y - 200,
+    fire: false,
+  };
+}
+
+/**
+ * Set `game` to the named scene (title, action, swarm or over) and return the
+ * screen to draw over it and the best score to show.
+ */
+export function stageShot(name, game) {
   if (name === 'action') {
-    world.screen = SCREEN_PLAY;
-    world.score = 1240;
-    world.lives = 3;
-    world.wave = 3;
-    world.chain = 9;
-    world.multiplier = 3;
-    world.chainTimer = 1.8;
-    world.kills = 41;
-    world.ship = makeShip(STAGE_W / 2, STAGE_H - 160);
-    world.ship.angle = -Math.PI / 2 - 0.3;
-    scatterPests(world, ['mite', 'mite', 'mite', 'pod', 'wasp', 'mite', 'wasp'], rng);
-    scatterShots(world, 6, rng);
-    world.spines.push({ x: 700, y: 300, vx: -120, vy: 200, radius: 6, life: 2 });
-    world.spines.push({ x: 500, y: 260, vx: 90, vy: 210, radius: 6, life: 2 });
-    world.pickups.push({ kind: 'nectar', x: 820, y: 420, vy: 46, life: 9 });
-    burst(world, 420, 240, '#ff5d8f', 12, 200);
-    burst(world, 880, 300, '#b388ff', 14, 200);
-    world.floats.push({ x: 420, y: 210, text: '+30', life: 0.8, color: '#ff5d8f' });
-    world.floats.push({ x: 880, y: 270, text: '+60', life: 0.8, color: '#b388ff' });
-    return { screen: SCREEN_PLAY, best };
+    game.reset();
+    for (let t = 0; t < ACTION_SECONDS; t += STEP) {
+      game.step(STEP, autopilot(game.state), false);
+      if (game.state.over) break;
+    }
+    // Keep playing a little longer until the frame is busy: several enemies
+    // on screen and shots in flight, so the cover shows the fight, not the lull.
+    for (let t = 0; t < 6 && (game.state.enemies.length < 8 || game.state.bullets.length < 2); t += STEP) {
+      game.step(STEP, autopilot(game.state), false);
+      if (game.state.over) break;
+    }
+    // Then fly the ship back toward the middle of the garden (still firing),
+    // so the cover frames the fight instead of a ship pinned to a corner.
+    for (let t = 0; t < 4; t += STEP) {
+      const s = game.state;
+      const d = Math.hypot(640 - s.player.x, 400 - s.player.y);
+      if (d < 250) break;
+      const input = autopilot(s);
+      input.mx = (640 - s.player.x) / d;
+      input.my = (400 - s.player.y) / d;
+      game.step(STEP, input, false);
+      if (s.over) break;
+    }
+    return { screen: SCREEN_PLAY, best: game.state.score };
   }
   if (name === 'swarm') {
-    world.screen = SCREEN_PLAY;
-    world.score = 3120;
-    world.lives = 2;
-    world.wave = 6;
-    world.chain = 17;
-    world.multiplier = 5;
-    world.chainTimer = 2.1;
-    world.kills = 103;
-    world.banner = 'WAVE 6';
-    world.bannerTimer = 1.2;
-    world.ship = makeShip(STAGE_W / 2 - 120, STAGE_H - 150);
-    world.ship.angle = -Math.PI / 2 + 0.4;
-    scatterPests(
-      world,
-      ['mite', 'mite', 'mite', 'mite', 'pod', 'pod', 'wasp', 'wasp', 'mite', 'mite', 'wasp', 'pod'],
-      rng,
-    );
-    scatterShots(world, 9, rng);
-    world.spines.push({ x: 640, y: 320, vx: -100, vy: 210, radius: 6, life: 2 });
-    world.spines.push({ x: 760, y: 280, vx: 60, vy: 220, radius: 6, life: 2 });
-    world.spines.push({ x: 420, y: 350, vx: 140, vy: 180, radius: 6, life: 2 });
-    world.pickups.push({ kind: 'nectar', x: 900, y: 460, vy: 46, life: 9 });
-    world.pickups.push({ kind: 'heart', x: 300, y: 500, vy: 46, life: 9 });
-    burst(world, 500, 260, '#ffd23f', 14, 220);
-    burst(world, 940, 320, '#ff5d8f', 12, 200);
-    world.floats.push({ x: 500, y: 230, text: '+100', life: 0.8, color: '#ffd23f' });
-    return { screen: SCREEN_PLAY, best };
+    game.burstWave(SWARM_WAVE);
+    for (let t = 0; t < SWARM_SETTLE_SECONDS; t += STEP) {
+      game.step(STEP, autopilot(game.state), false);
+    }
+    return { screen: SCREEN_PLAY, best: game.state.score };
   }
-  // 'over'
-  world.screen = SCREEN_OVER;
-  world.score = 2480;
-  world.lives = 0;
-  world.wave = 5;
-  world.kills = 86;
-  world.ship = makeShip(STAGE_W / 2, STAGE_H - 160);
-  world.ship.alive = false;
-  scatterPests(world, ['mite', 'pod', 'wasp'], rng);
-  burst(world, STAGE_W / 2, STAGE_H - 160, '#7df9d8', 30, 320);
-  return { screen: SCREEN_OVER, best };
+  if (name === 'over') {
+    // A brave but clumsy pilot: it fires at the nearest enemy and scores, but
+    // never dodges, so the mites catch up and end the run.
+    game.reset();
+    for (let t = 0; t < OVER_LIMIT_SECONDS; t += STEP) {
+      const pilot = autopilot(game.state);
+      pilot.mx = 0.12;
+      pilot.my = 0;
+      if (game.step(STEP, pilot, false) & EVENT_OVER) break;
+    }
+    return { screen: SCREEN_OVER, best: game.state.score };
+  }
+  game.reset();
+  for (let t = 0; t < TITLE_SECONDS; t += STEP) {
+    game.step(STEP, idleInput(game.state), true);
+  }
+  return { screen: SCREEN_TITLE, best: 0 };
 }
